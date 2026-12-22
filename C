@@ -1,0 +1,292 @@
+local Players = game:GetService("Players")
+local ChatService = game:GetService("Chat")
+local player = Players.LocalPlayer
+
+local TARGET_PLACE_ID = 70411440483149
+local WAIT_TIME = 0.4 -- เวลารอ (วินาที)
+local UNDERGROUND_OFFSET = 1000 -- ระยะย้ายลงด้านล่าง (studs)
+
+local PARTY_SLOTS = { "~n1", "~n2", "~n3", "~n4" }
+local TARGET_USER_ID = player.UserId -- หรือเปลี่ยนเป็นเลข ID เป้าหมาย เช่น 1797943058
+local CREATE_PARTY_NONCE = 3358083 -- อัปเดตตามค่า nonce/token ปัจจุบันที่เกมส่งมา
+local ENTER_PAD_NONCE = 3353045  -- อัปเดตตามค่า nonce/token ปัจจุบันที่เกมส่งมา
+local USE_RANDOM_NONCE = false -- ตั้งเป็น true เฉพาะกรณีทดสอบที่เซิร์ฟเวอร์ไม่ตรวจ nonce
+
+local WAIT_FOR_OTHER_PLAYERS = true -- รอจนกว่าจะมีผู้เล่นอื่นในห้อง
+local PLAYER_CHECK_INTERVAL = 1 -- ความถี่ในการเช็กผู้เล่น (วินาที)
+local MAX_PLAYER_WAIT = 0 -- 0 = รอไม่มีกำหนด, หรือใส่จำนวนวินาทีเพื่อหมดเวลาแล้วข้าม
+
+local FLY_ATTACHMENT_NAME = "ScriptFlyAttachment"
+local FLY_VELOCITY_NAME = "ScriptFlyVelocity"
+
+-- ฟังก์ชันดึง HumanoidRootPart ของผู้เล่น
+local function getRootPart()
+	local character = player.Character or player.CharacterAdded:Wait()
+	return character:WaitForChild("HumanoidRootPart", 5)
+end
+
+-- ฟังก์ชันเช็กว่ามีผู้เล่นอื่นในห้องหรือไม่ (ไม่รวมตัวเอง)
+local function hasOtherPlayersInRoom()
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if otherPlayer ~= player then
+			return true
+		end
+	end
+	return false
+end
+
+local function waitForOtherPlayers()
+	if hasOtherPlayersInRoom() then
+		return true
+	end
+
+	if not WAIT_FOR_OTHER_PLAYERS then
+		warn("ไม่มีผู้เล่นอื่นในห้อง ข้าม CreateParty")
+		return false
+	end
+
+	print("กำลังรอผู้เล่นอื่นเข้าห้องก่อนสร้างปาร์ตี้...")
+	local elapsed = 0
+	while not hasOtherPlayersInRoom() do
+		task.wait(PLAYER_CHECK_INTERVAL)
+		elapsed += PLAYER_CHECK_INTERVAL
+		if MAX_PLAYER_WAIT > 0 and elapsed >= MAX_PLAYER_WAIT then
+			warn("รอผู้เล่นอื่นเกินเวลาที่กำหนด ข้าม CreateParty")
+			return false
+		end
+	end
+
+	print("พบผู้เล่นอื่นในห้องแล้ว เริ่มสร้างปาร์ตี้")
+	return true
+end
+
+-- ฟังก์ชันเปิด/ปิดและกำหนดความเร็วการลอยตัวด้วย LinearVelocity
+local function setFlying(hrp, enabled, velocityVector)
+	if not hrp or not hrp.Parent then
+		return
+	end
+
+	local existingAttachment = hrp:FindFirstChild(FLY_ATTACHMENT_NAME)
+	local existingVelocity = hrp:FindFirstChild(FLY_VELOCITY_NAME)
+
+	if enabled then
+		local attachment = existingAttachment
+		if not attachment then
+			attachment = Instance.new("Attachment")
+			attachment.Name = FLY_ATTACHMENT_NAME
+			attachment.Parent = hrp
+		end
+
+		local velocity = existingVelocity
+		if not velocity then
+			velocity = Instance.new("LinearVelocity")
+			velocity.Name = FLY_VELOCITY_NAME
+			velocity.Attachment0 = attachment
+			velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+			velocity.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+			velocity.MaxForce = math.huge
+			velocity.Parent = hrp
+		end
+
+		velocity.VectorVelocity = velocityVector or Vector3.zero
+		hrp.AssemblyLinearVelocity = velocityVector or Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+	else
+		if existingVelocity then
+			existingVelocity:Destroy()
+		end
+		if existingAttachment then
+			existingAttachment:Destroy()
+		end
+	end
+end
+
+-- ฟังก์ชันหาตำแหน่ง CFrame ของวัตถุหรือ ProximityPrompt
+local function getTargetCFrame(target)
+	if target:IsA("BasePart") then
+		return target.CFrame
+	elseif target:IsA("Model") then
+		return target:GetPivot()
+	elseif target:IsA("Attachment") then
+		return target.WorldCFrame
+	else
+		local part = target:FindFirstChildWhichIsA("BasePart", true)
+		if part then
+			return part.CFrame
+		end
+	end
+	return nil
+end
+
+-- ฟังก์ชันกด ProximityPrompt ทันที
+local function instantPP(prompt)
+	if not prompt or not prompt.Parent then
+		return
+	end
+
+	local oldHoldDuration = prompt.HoldDuration
+	prompt.HoldDuration = 0
+
+	if typeof(fireproximityprompt) == "function" then
+		fireproximityprompt(prompt)
+	else
+		prompt:InputHoldBegin()
+		task.wait()
+		prompt:InputHoldEnd()
+	end
+
+	prompt.HoldDuration = oldHoldDuration
+end
+
+local function nextNonce(fallback)
+	if USE_RANDOM_NONCE then
+		return math.random(1000000, 9999999)
+	end
+	return fallback
+end
+
+-- ส่วนที่ 1: ทำงานเฉพาะ PlaceId ที่กำหนด (รอผู้เล่นอื่น แล้วลอง slot ~n1 ถึง ~n4)
+local function runPlaceActions()
+	if game.PlaceId ~= TARGET_PLACE_ID then
+		return
+	end
+
+	if not waitForOtherPlayers() then
+		return
+	end
+
+	local remoteEvent = ChatService:WaitForChild("RemoteEvent", 5)
+	local remoteFunction = ChatService:WaitForChild("RemoteFunction", 5)
+	if not remoteEvent or not remoteFunction then
+		warn("ไม่พบ Chat RemoteEvent หรือ RemoteFunction")
+		return
+	end
+
+	for _, slot in ipairs(PARTY_SLOTS) do
+		local createNonce = nextNonce(CREATE_PARTY_NONCE)
+		local enterNonce = nextNonce(ENTER_PAD_NONCE)
+
+		local createArgs = {
+			createNonce,
+			"CreateParty",
+			slot,
+			"~n" .. tostring(TARGET_USER_ID),
+		}
+		remoteEvent:FireServer(unpack(createArgs))
+
+		task.wait(1)
+
+		local enterArgs = {
+			enterNonce,
+			"EnterPad",
+			slot,
+		}
+		local ok, result = pcall(function()
+			return remoteFunction:InvokeServer(unpack(enterArgs))
+		end)
+
+		if ok and result then
+			print("เข้าช่องสำเร็จที่ " .. slot)
+			break
+		end
+
+		task.wait(0.5)
+	end
+end
+
+-- ส่วนที่ 2: เก็บ BaubleBunches แล้วลงใต้ดิน
+local function collectBaubleBunches()
+	local baubleBunches = workspace:FindFirstChild("BaubleBunches")
+	if not baubleBunches then
+		warn("ไม่พบ workspace.BaubleBunches")
+		return
+	end
+
+	local items = baubleBunches:GetChildren()
+	local index = 1
+	local activeFlyHrp = nil
+
+	local ok, runtimeErr = pcall(function()
+		while true do
+			local target = items[index]
+			if not target then
+				print("ทำงานครบแล้ว ไม่พบลำดับที่ " .. index)
+				break
+			end
+
+			if target.Parent then
+				local hrp = getRootPart()
+				if not hrp then
+					warn("ไม่พบ HumanoidRootPart")
+					break
+				end
+
+				if hrp ~= activeFlyHrp then
+					setFlying(activeFlyHrp, false)
+					setFlying(hrp, true, Vector3.zero)
+					activeFlyHrp = hrp
+				end
+
+				local prompts = {}
+				if target:IsA("ProximityPrompt") then
+					table.insert(prompts, target)
+				end
+				for _, descendant in target:GetDescendants() do
+					if descendant:IsA("ProximityPrompt") then
+						table.insert(prompts, descendant)
+					end
+				end
+
+				local targetCFrame = nil
+				if #prompts > 0 and prompts[1].Parent then
+					targetCFrame = getTargetCFrame(prompts[1].Parent)
+				end
+				if not targetCFrame then
+					targetCFrame = getTargetCFrame(target)
+				end
+
+				if targetCFrame then
+					hrp.CFrame = targetCFrame + Vector3.new(0, 3, 0)
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.AssemblyAngularVelocity = Vector3.zero
+					task.wait(WAIT_TIME)
+				else
+					warn("ไม่พบตำแหน่งของลำดับที่ " .. index)
+				end
+
+				for _, prompt in prompts do
+					instantPP(prompt)
+					task.wait(WAIT_TIME)
+				end
+
+				task.wait(WAIT_TIME)
+			end
+
+			index += 1
+		end
+	end)
+
+	if not ok then
+		warn("เกิดข้อผิดพลาดระหว่างทำงาน:", runtimeErr)
+		setFlying(activeFlyHrp, false)
+		return
+	end
+
+	-- เมื่อทำงานครบแล้ว ให้ปิดการลอยตัวและย้ายตำแหน่งลงด้านล่าง 1000 studs
+	task.wait(WAIT_TIME)
+	local hrp = getRootPart()
+	if hrp then
+		setFlying(activeFlyHrp, false)
+		if hrp ~= activeFlyHrp then
+			setFlying(hrp, false)
+		end
+
+		hrp.CFrame = hrp.CFrame - Vector3.new(0, UNDERGROUND_OFFSET, 0)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+-- เริ่มทำงานตามลำดับ
+runPlaceActions()
+collectBaubleBunches()
